@@ -13,7 +13,7 @@
 
 import { z } from "zod";
 
-export type LlmProvider = "anthropic" | "openai" | "google";
+export type LlmProvider = "anthropic" | "openai" | "google" | "deepseek";
 
 export interface CompleteOptions {
   /** Max output tokens. Keep this modest; callers should ask for concise answers. */
@@ -37,7 +37,7 @@ function getProvider(): LlmProvider {
   const p = process.env.LLM_PROVIDER as LlmProvider | undefined;
   if (!p) {
     throw new Error(
-      "LLM_PROVIDER is not set. Set it to anthropic, openai, or google in .env."
+      "LLM_PROVIDER is not set. Set it to anthropic, openai, google, or deepseek in .env."
     );
   }
   return p;
@@ -69,6 +69,31 @@ async function callOpenAI(
   const { default: OpenAI } = await import("openai");
   const client = new OpenAI({ apiKey: process.env.LLM_API_KEY });
   const model = process.env.LLM_MODEL || "gpt-4o";
+  const resp = await client.chat.completions.create({
+    model,
+    max_tokens: opts.maxTokens ?? 1000,
+    messages: [
+      ...(opts.system
+        ? [{ role: "system" as const, content: opts.system }]
+        : []),
+      { role: "user" as const, content: prompt },
+    ],
+  });
+  return resp.choices[0]?.message?.content ?? "";
+}
+
+async function callDeepSeek(
+  prompt: string,
+  opts: CompleteOptions
+): Promise<string> {
+  // DeepSeek exposes an OpenAI-compatible API, so we reuse the openai SDK
+  // with a custom baseURL instead of pulling in a separate vendor SDK.
+  const { default: OpenAI } = await import("openai");
+  const client = new OpenAI({
+    apiKey: process.env.LLM_API_KEY,
+    baseURL: "https://api.deepseek.com",
+  });
+  const model = process.env.LLM_MODEL || "deepseek-chat";
   const resp = await client.chat.completions.create({
     model,
     max_tokens: opts.maxTokens ?? 1000,
@@ -120,6 +145,9 @@ export async function complete<T = string>(
       break;
     case "google":
       text = await callGoogle(prompt, opts);
+      break;
+    case "deepseek":
+      text = await callDeepSeek(prompt, opts);
       break;
     default:
       throw new Error(`Unknown LLM_PROVIDER: ${provider}`);
