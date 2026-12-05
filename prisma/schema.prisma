@@ -1,0 +1,251 @@
+// Prisma schema implementing build brief section 6.
+// Postgres assumed (e.g. via Supabase). Swap provider to "sqlite" for a
+// Turso/SQLite setup if that's the chosen path — see brief section 5.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Category {
+  travel
+  dining
+  entertainment
+  online
+  offline
+  upi
+  groceries
+  fuel
+  utilities
+  healthcare
+  insurance
+  rent
+  gold
+  intl
+}
+
+enum Confidence {
+  verified
+  unverified
+  stale
+}
+
+enum Period {
+  monthly
+  quarterly
+  annual
+}
+
+enum TransactionSource {
+  manual
+  csv_upload
+  statement_pdf
+}
+
+enum OfferSource {
+  gmail
+  manual_paste
+  screenshot_upload
+}
+
+enum ReviewEntityType {
+  CardRewardRate
+  CardMilestone
+  Offer
+}
+
+enum ReviewStatus {
+  pending
+  approved
+  rejected
+}
+
+enum ReminderChannel {
+  push
+  email
+  both
+}
+
+// Single-user app, but modeled with a User row so auth and future
+// multi-profile use (e.g. a spouse's cards) aren't precluded.
+model User {
+  id                 String    @id @default(cuid())
+  email              String    @unique
+  passwordHash       String?
+  creditScore        Int?
+  creditScoreDate    DateTime?
+  recentEnquiries    Int?
+  totalLimit         Int?
+  // Phase 2 Gmail sync: a long-lived refresh token for the read-only
+  // Gmail scope. Treat as a secret; never log or return it from an API route.
+  gmailRefreshToken  String?
+  gmailLastSyncedAt  DateTime?
+  createdAt          DateTime  @default(now())
+
+  cards              Card[]
+  reminders          Reminder[]
+  pushSubscriptions  PushSubscription[]
+  creditScoreEntries CreditScoreEntry[]
+  cardRadarSuggestions CardRadarSuggestion[]
+}
+
+// Phase 3: manual score entries over time, since no bureau offers a public
+// individual API (build brief section 10). The User.creditScore/
+// creditScoreDate fields hold the latest value for quick reads elsewhere;
+// this table is the source of truth for the trend view.
+model CreditScoreEntry {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id])
+  score           Int
+  date            DateTime
+  recentEnquiries Int?
+  totalLimit      Int?
+  createdAt       DateTime @default(now())
+}
+
+enum RadarVerdict {
+  worth_applying
+  wait
+  informational
+}
+
+// Phase 3 card radar: periodic LLM+search pass suggesting new cards. Kept
+// separate from ReviewQueueItem since this never modifies the user's own
+// wallet data — it's a suggestion to consider, not a proposed fact about a
+// card the user already owns.
+model CardRadarSuggestion {
+  id                  String       @id @default(cuid())
+  userId              String
+  user                User         @relation(fields: [userId], references: [id])
+  cardName            String
+  bank                String
+  category            Category
+  reason              String
+  ratePercent         Float?
+  typicalScoreNeeded  Int?
+  verdict             RadarVerdict
+  sourceUrl           String?
+  createdAt           DateTime     @default(now())
+}
+
+// Phase 2 Web Push: one row per browser/device that has opted in.
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+}
+
+model Card {
+  id                      String    @id @default(cuid())
+  userId                  String
+  user                    User      @relation(fields: [userId], references: [id])
+  name                    String
+  bank                    String
+  last4                   String
+  creditLimit             Int
+  annualFee               Int       @default(0)
+  isLifetimeFree          Boolean   @default(false)
+  feeWaiverSpendThreshold Int?
+  statementDay            Int // day of month, 1-31
+  dueDay                  Int // day of month, 1-31
+  renewalMonth            Int? // 1-12
+  birthdayBenefitText     String?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  rewardRates  CardRewardRate[]
+  milestones   CardMilestone[]
+  transactions Transaction[]
+  offers       Offer[]
+  reminders    Reminder[]
+}
+
+model CardRewardRate {
+  id             String     @id @default(cuid())
+  cardId         String
+  card           Card       @relation(fields: [cardId], references: [id])
+  category       Category
+  ratePercent    Float
+  monthlyCapAmount Int?
+  exclusionNote  String?
+  sourceUrl      String?
+  verifiedAt     DateTime?
+  confidence     Confidence @default(unverified)
+
+  @@unique([cardId, category])
+}
+
+model CardMilestone {
+  id              String     @id @default(cuid())
+  cardId          String
+  card            Card       @relation(fields: [cardId], references: [id])
+  spendThreshold  Int
+  period          Period
+  benefitText     String
+  sourceUrl       String?
+  verifiedAt      DateTime?
+  confidence      Confidence @default(unverified)
+}
+
+model Transaction {
+  id          String            @id @default(cuid())
+  cardId      String
+  card        Card              @relation(fields: [cardId], references: [id])
+  date        DateTime
+  merchantRaw String
+  amount      Int
+  category    Category
+  source      TransactionSource @default(manual)
+}
+
+model Offer {
+  id          String      @id @default(cuid())
+  cardId      String?
+  card        Card?       @relation(fields: [cardId], references: [id])
+  title       String
+  benefitText String
+  minSpend    Int?
+  promoCode   String?
+  validFrom   DateTime?
+  validTo     DateTime?
+  isTargeted  Boolean     @default(false)
+  source      OfferSource
+  sourceRef   String? // email id, or a free-text note for manual/screenshot entries
+  confidence  Confidence  @default(unverified)
+  createdAt   DateTime    @default(now())
+}
+
+model Reminder {
+  id         String          @id @default(cuid())
+  userId     String
+  user       User            @relation(fields: [userId], references: [id])
+  cardId     String?
+  card       Card?           @relation(fields: [cardId], references: [id])
+  title      String
+  date       DateTime
+  recurrence String? // e.g. "annual"; null for one-off
+  channel    ReminderChannel @default(push)
+}
+
+// Every automated write (weekly refresh, mail sync, card radar) lands here
+// first. Nothing updates CardRewardRate/CardMilestone/Offer directly except
+// a user-approved ReviewQueueItem. See build brief section 2.1.
+model ReviewQueueItem {
+  id             String           @id @default(cuid())
+  entityType     ReviewEntityType
+  entityId       String? // null when proposing a brand-new row
+  proposedChange Json
+  reason         String
+  status         ReviewStatus     @default(pending)
+  createdAt      DateTime         @default(now())
+  resolvedAt     DateTime?
+}
